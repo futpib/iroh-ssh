@@ -103,6 +103,18 @@ impl Builder {
         let secret_key = SecretKey::from_bytes(&self.secret_key);
         let mut builder = Endpoint::builder(iroh::endpoint::presets::N0).secret_key(secret_key);
 
+        // Android network drivers can reject UDP_SEGMENT with EIO. Iroh caches
+        // the initial segment limit, so the socket's fallback cannot stop
+        // subsequent batches and SSH streams stall on larger writes.
+        #[cfg(target_os = "android")]
+        {
+            builder = builder.transport_config(
+                iroh::endpoint::QuicTransportConfig::builder()
+                    .enable_segmentation_offload(false)
+                    .build(),
+            );
+        }
+
         if !self.relay_urls.is_empty() {
             let relay_map = self.relay_urls.iter().cloned().collect();
             builder = builder.relay_mode(RelayMode::Custom(relay_map));
