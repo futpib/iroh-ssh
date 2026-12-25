@@ -9,6 +9,8 @@ use iroh::{EndpointId, RelayUrl};
 
 use crate::IrohSsh;
 
+const PIGEONS_ALPN: &[u8] = b"/pigeons/0";
+
 #[derive(Debug, Clone, Default)]
 pub struct ConnectOptions {
     pub relay_urls: Vec<String>,
@@ -37,7 +39,7 @@ fn parse_relay_urls(urls: &[String]) -> anyhow::Result<Vec<RelayUrl>> {
         .collect()
 }
 
-/// Connect to a remote iroh-ssh endpoint.
+/// Connect to a remote iroh-ssh endpoint or Pigeons roost.
 /// Returns the local TCP port to connect an SSH client to.
 /// The port also serves as the connection identifier for `disconnect`.
 pub async fn connect(endpoint_id: String, options: ConnectOptions) -> anyhow::Result<u16> {
@@ -172,7 +174,13 @@ async fn proxy_connection(
     endpoint_id: EndpointId,
     connection_slot: Arc<std::sync::Mutex<Option<iroh::endpoint::Connection>>>,
 ) -> anyhow::Result<()> {
-    let conn = endpoint.connect(endpoint_id, &IrohSsh::ALPN()).await?;
+    // Both protocols carry raw SSH on the first bidirectional stream.
+    let options =
+        iroh::endpoint::ConnectOptions::new().with_additional_alpns(vec![PIGEONS_ALPN.to_vec()]);
+    let conn = endpoint
+        .connect_with_opts(endpoint_id, &IrohSsh::ALPN(), options)
+        .await?
+        .await?;
 
     {
         let mut slot = connection_slot.lock().unwrap();
@@ -190,4 +198,54 @@ async fn proxy_connection(
     };
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroh::{Endpoint, address_lookup::memory::MemoryLookup, endpoint::presets};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn round_trip(alpn: &[u8]) -> anyhow::Result<()> {
+        let server = Endpoint::builder(presets::Minimal)
+            .alpns(vec![alpn.to_vec()])
+            .bind()
+            .await?;
+        let client = Endpoint::builder(presets::Minimal)
+            .address_lookup(MemoryLookup::from_endpoint_info([server.addr()]))
+            .bind()
+            .await?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut ssh = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
+        let (tcp, _) = listener.accept().await?;
+        let slot = Arc::new(std::sync::Mutex::new(None));
+        let proxy = proxy_connection(tcp, &client, server.id(), slot);
+        let exchange = async move {
+            const REQUEST: &[u8] = b"SSH-2.0-client\r\n";
+            const REPLY: &[u8] = b"SSH-2.0-server\r\n";
+            ssh.write_all(REQUEST).await?;
+            let conn = server.accept().await.unwrap().await?;
+            assert_eq!(conn.alpn(), alpn);
+            let (mut send, mut recv) = conn.accept_bi().await?;
+            let mut request = [0; REQUEST.len()];
+            recv.read_exact(&mut request).await?;
+            assert_eq!(request, REQUEST);
+            send.write_all(REPLY).await?;
+            let mut reply = [0; REPLY.len()];
+            ssh.read_exact(&mut reply).await?;
+            assert_eq!(reply, REPLY);
+            Ok(())
+        };
+        tokio::try_join!(proxy, exchange)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn proxy_supports_iroh_ssh_and_pigeons() -> anyhow::Result<()> {
+        for alpn in [b"/iroh/ssh".as_slice(), b"/pigeons/0"] {
+            tokio::time::timeout(Duration::from_secs(5), round_trip(alpn)).await??;
+        }
+        Ok(())
+    }
 }
