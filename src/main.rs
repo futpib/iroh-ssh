@@ -1,8 +1,8 @@
 use clap::Parser;
 use iroh_ssh::{Cli, Cmd, ConnectArgs, ServiceCmd, api};
 
-#[cfg(not(target_os = "windows"))]
-use anyhow::bail;
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -32,7 +32,17 @@ async fn main() -> anyhow::Result<()> {
                         key_dir,
                         relay_url,
                         extra_relay_url,
-                    } => api::service::install(ssh_port, key_dir, relay_url, extra_relay_url).await,
+                        no_probe,
+                    } => {
+                        api::service::install(
+                            ssh_port,
+                            key_dir,
+                            relay_url,
+                            extra_relay_url,
+                            no_probe,
+                        )
+                        .await
+                    }
                     ServiceCmd::Uninstall => api::service::uninstall().await,
                 }
             }
@@ -50,12 +60,13 @@ async fn main() -> anyhow::Result<()> {
                 args.key_dir,
                 args.relay_url,
                 args.extra_relay_url,
+                args.no_probe,
             )
             .await
         }
         #[cfg(not(target_os = "windows"))]
         Some(Cmd::RunService(_)) => {
-            bail!("service runtime is only available on windows");
+            anyhow::bail!("service runtime is only available on windows");
         }
         None => {
             let conn_args = ConnectArgs {
