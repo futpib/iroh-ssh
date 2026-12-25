@@ -30,7 +30,30 @@ static CONNECTIONS: LazyLock<Mutex<HashMap<u16, ConnectionState>>> =
 struct ConnectionState {
     iroh_ssh: IrohSsh,
     shutdown: tokio::sync::watch::Sender<bool>,
-    connection: Arc<std::sync::Mutex<Option<iroh::endpoint::Connection>>>,
+    connection: Arc<std::sync::Mutex<ProxyState>>,
+}
+
+#[derive(Default)]
+struct ProxyState {
+    attempt: u64,
+    connection: Option<iroh::endpoint::Connection>,
+    error: Option<String>,
+}
+
+impl ProxyState {
+    fn begin(&mut self) -> u64 {
+        self.attempt += 1;
+        self.connection = None;
+        self.error = None;
+        self.attempt
+    }
+
+    fn current(&self) -> anyhow::Result<Option<iroh::endpoint::Connection>> {
+        if let Some(error) = &self.error {
+            anyhow::bail!("{error}");
+        }
+        Ok(self.connection.clone())
+    }
 }
 
 fn parse_relay_urls(urls: &[String]) -> anyhow::Result<Vec<RelayUrl>> {
@@ -57,8 +80,7 @@ pub async fn connect(endpoint_id: String, options: ConnectOptions) -> anyhow::Re
 
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
 
-    let connection: Arc<std::sync::Mutex<Option<iroh::endpoint::Connection>>> =
-        Arc::new(std::sync::Mutex::new(None));
+    let connection = Arc::new(std::sync::Mutex::new(ProxyState::default()));
 
     let inner = iroh_ssh.inner.as_ref().unwrap().clone();
     let connection_slot = connection.clone();
@@ -72,9 +94,10 @@ pub async fn connect(endpoint_id: String, options: ConnectOptions) -> anyhow::Re
                             let inner = inner.clone();
                             let eid = parsed_id;
                             let conn_slot = connection_slot.clone();
+                            let attempt = conn_slot.lock().unwrap().begin();
                             tokio::spawn(async move {
                                 if let Err(e) = proxy_connection(
-                                    tcp_stream, &inner.endpoint, eid, conn_slot
+                                    tcp_stream, &inner.endpoint, eid, conn_slot, attempt
                                 ).await {
                                     tracing::error!("proxy error: {e}");
                                 }
@@ -135,14 +158,14 @@ pub async fn connections() -> Vec<u16> {
 }
 
 /// Query connection info for an active connection by its port.
-/// Returns `None` if no iroh connection has been established yet.
+/// Returns `None` while connecting, or the latest tunnel setup error on failure.
 pub async fn connection_info(port: u16) -> anyhow::Result<Option<IrohConnectionInfo>> {
     let connections = CONNECTIONS.lock().await;
     let state = connections
         .get(&port)
         .ok_or_else(|| anyhow::anyhow!("no connection on port {port}"))?;
 
-    let conn = state.connection.lock().unwrap().clone();
+    let conn = state.connection.lock().unwrap().current()?;
     let Some(conn) = conn else {
         return Ok(None);
     };
@@ -172,24 +195,33 @@ async fn proxy_connection(
     mut tcp_stream: tokio::net::TcpStream,
     endpoint: &iroh::Endpoint,
     endpoint_id: EndpointId,
-    connection_slot: Arc<std::sync::Mutex<Option<iroh::endpoint::Connection>>>,
+    connection_slot: Arc<std::sync::Mutex<ProxyState>>,
+    attempt: u64,
 ) -> anyhow::Result<()> {
     // Both protocols carry raw SSH on the first bidirectional stream.
     let options =
         iroh::endpoint::ConnectOptions::new().with_additional_alpns(vec![PIGEONS_ALPN.to_vec()]);
-    let conn = endpoint
-        .connect_with_opts(endpoint_id, &IrohSsh::ALPN(), options)
-        .await?
-        .await?;
-
+    let setup = async {
+        let conn = endpoint
+            .connect_with_opts(endpoint_id, &IrohSsh::ALPN(), options)
+            .await?
+            .await?;
+        let streams = conn.open_bi().await?;
+        anyhow::Ok((conn, streams))
+    }
+    .await;
+    // Publish the result before dropping the TCP socket so the SSH client can
+    // distinguish a failed tunnel from an SSH server closing the connection.
     {
         let mut slot = connection_slot.lock().unwrap();
-        if slot.is_none() {
-            *slot = Some(conn.clone());
+        if slot.attempt == attempt {
+            match &setup {
+                Ok((conn, _)) => slot.connection = Some(conn.clone()),
+                Err(e) => slot.error = Some(format!("{e:#}")),
+            }
         }
     }
-
-    let (mut iroh_send, mut iroh_recv) = conn.open_bi().await?;
+    let (_conn, (mut iroh_send, mut iroh_recv)) = setup?;
     let (mut tcp_read, mut tcp_write) = tcp_stream.split();
 
     tokio::select! {
@@ -219,8 +251,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let mut ssh = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
         let (tcp, _) = listener.accept().await?;
-        let slot = Arc::new(std::sync::Mutex::new(None));
-        let proxy = proxy_connection(tcp, &client, server.id(), slot);
+        let slot = Arc::new(std::sync::Mutex::new(ProxyState::default()));
+        let proxy = proxy_connection(tcp, &client, server.id(), slot, 0);
         let exchange = async move {
             const REQUEST: &[u8] = b"SSH-2.0-client\r\n";
             const REPLY: &[u8] = b"SSH-2.0-server\r\n";
@@ -238,6 +270,25 @@ mod tests {
             Ok(())
         };
         tokio::try_join!(proxy, exchange)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_setup_is_reported_until_the_next_attempt() -> anyhow::Result<()> {
+        let endpoint = Endpoint::builder(presets::Minimal).bind().await?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut client = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
+        let (tcp, _) = listener.accept().await?;
+        let slot = Arc::new(std::sync::Mutex::new(ProxyState::default()));
+        let attempt = slot.lock().unwrap().begin();
+        let err = proxy_connection(tcp, &endpoint, endpoint.id(), slot.clone(), attempt)
+            .await
+            .unwrap_err();
+        assert_eq!(client.read(&mut [0]).await?, 0);
+        let mut state = slot.lock().unwrap();
+        assert_eq!(state.current().unwrap_err().to_string(), format!("{err:#}"));
+        state.begin();
+        assert!(state.current()?.is_none());
         Ok(())
     }
 
